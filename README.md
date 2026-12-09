@@ -1,22 +1,22 @@
-# FebonOS TikTok Cloud Server 🚀
+# FebonOS TikTok Cloud Server 
 
-Máy chủ phát trực tiếp TikTok và xử lý dữ liệu (API TikWM, QR Login, Transcoder FFmpeg sang màn hình ST75256 192x64 2-bit Monochrome) dành cho máy tính bỏ túi FebonOS (ESP32-S3).
+Máy chủ phát trực tiếp TikTok và xử lý dữ liệu (API TikWM, QR Login, Transcoder FFmpeg sang màn hình ST75256 192x64 2-bit Monochrome) dành cho cassino clone FebonOS (ESP32-S3).
 
 ---
 
-## 🌟 Tính Năng
-1. **Hoạt động Cloud 100% độc lập**: Không cần bật máy tính ở nhà làm server trung gian.
-2. **Triển khai miễn phí 100% không cần thẻ tín dụng** (trên Render.com hoặc Zeabur).
+## Tính Năng
+1. **Hoạt động Cloud độc lập**: Không cần bật máy tính ở nhà làm server trung gian.
+2. **Triển khai miễn phí không cần thẻ tín dụng/phí** (trên Render.com hoặc Zeabur).
 3. **TikWM Data Engine**: Lấy dữ liệu video xu hướng, tìm kiếm hashtag/từ khóa, bình luận và thông tin hồ sơ trực tiếp không bị CAPTCHA chặn.
 4. **Đăng nhập bằng mã QR**: Tạo mã QR TikTok Web Passport để quét trực tiếp bằng ứng dụng TikTok trên điện thoại.
-5. **Trang cá nhân & Lưới Video (3-Column Grid)**: Hiển thị avatar, ảnh bìa banner mới, tiểu sử bio, số follow, và lưới 3 cột thumbnail video có số view để chọn xem trực tiếp.
-6. **FFmpeg Transcoding siêu tối ưu**:
+5. **Trang cá nhân & Lưới Video**: Hiển thị avatar, ảnh bìa banner mới, tiểu sử bio, số follow, và lưới 3 cột thumbnail video có số view để chọn xem trực tiếp.
+6. **FFmpeg Transcodingtối ưu**:
    - Video: 162x64 (hoặc 192x64 toàn màn hình) 2-bit Dithered Monochrome (4 mức xám: Đen, Xám đậm, Xám nhạt, Trắng).
    - Âm thanh: 16kHz 16-bit Mono PCM đồng bộ với chip DAC I2S (PCM5102/MAX98357A).
 
 ---
 
-## 🚀 Hướng Dẫn Triển Khai Miễn Phí Trên Render.com (Không Cần Thẻ Tín Dụng)
+## Hướng Dẫn Triển Kha Trên Render.com (Không mất phí)
 
 *(Lưu ý: Hugging Face đã đổi chính sách bắt buộc trả phí gói PRO đối với Docker Spaces, do đó Render.com là giải pháp thay thế tốt nhất hiện nay, hoàn toàn miễn phí 750 giờ/tháng và không yêu cầu thẻ tín dụng).*
 
@@ -51,7 +51,7 @@ Sau đó nạp lại firmware vào ESP32 là xong!
 
 ---
 
-## 💻 Cách Chạy Thử Trên Máy Tính Cá Nhân (Local LAN)
+## 💻Cách Chạy Thử Trên Máy Tính Cá Nhân (Local)
 
 Nếu bạn muốn chạy thử nghiệm ngay trên mạng WiFi ở nhà:
 
