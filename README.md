@@ -1,6 +1,6 @@
 # FebonOS TikTok Cloud Server 
 
-Máy chủ phát trực tiếp TikTok và xử lý dữ liệu (API TikWM, QR Login, Transcoder FFmpeg sang màn hình ST75256 192x64 2-bit Monochrome) dành cho cassino clone FebonOS (ESP32-S3).
+Máy chủ trung gian cung cấp dữ liệu từ TikTok và xử lý dữ liệu (API TikWM, QR Login, Transcoder FFmpeg sang màn hình ST75256 192x64 2-bit Monochrome) dành cho Cassino clone FebonOS (ESP32-S3).
 
 ---
 
@@ -10,7 +10,7 @@ Máy chủ phát trực tiếp TikTok và xử lý dữ liệu (API TikWM, QR Lo
 3. **TikWM Data Engine**: Lấy dữ liệu video xu hướng, tìm kiếm hashtag/từ khóa, bình luận và thông tin hồ sơ trực tiếp không bị CAPTCHA chặn.
 4. **Đăng nhập bằng mã QR**: Tạo mã QR TikTok Web Passport để quét trực tiếp bằng ứng dụng TikTok trên điện thoại.
 5. **Trang cá nhân & Lưới Video**: Hiển thị avatar, ảnh bìa banner mới, tiểu sử bio, số follow, và lưới 3 cột thumbnail video có số view để chọn xem trực tiếp.
-6. **FFmpeg Transcodingtối ưu**:
+6. **FFmpeg Transcoding tối ưu**:
    - Video: 162x64 (hoặc 192x64 toàn màn hình) 2-bit Dithered Monochrome (4 mức xám: Đen, Xám đậm, Xám nhạt, Trắng).
    - Âm thanh: 16kHz 16-bit Mono PCM đồng bộ với chip DAC I2S (PCM5102/MAX98357A).
 
@@ -51,7 +51,7 @@ Sau đó nạp lại firmware vào ESP32 là xong!
 
 ---
 
-## 💻Cách Chạy Thử Trên Máy Tính Cá Nhân (Local)
+## Cách Chạy Thử Trên Máy Tính Cá Nhân (Local)
 
 Nếu bạn muốn chạy thử nghiệm ngay trên mạng WiFi ở nhà:
 
