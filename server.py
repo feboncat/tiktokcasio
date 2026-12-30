@@ -23,16 +23,21 @@ import uvicorn
 app = FastAPI(title="FebonOS TikTok Cloud Server")
 
 MAGIC_BYTE = 0xAA
-PKT_VIDEO = 0x01
-PKT_AUDIO = 0x02
+PKT_VIDEO = 0x01       # Legacy 2bpp packed (162x64)
+PKT_AUDIO = 0x02       # PCM 16kHz mono s16le
 PKT_TEXT = 0x03
+PKT_VIDEO_JPEG = 0x04  # Baseline Grayscale JPEG (160x64)
 
 FRAME_W = 162
 FRAME_H = 64
 FRAME_BYTES = ((FRAME_W + 3) // 4) * FRAME_H
 
+JPEG_W = 160
+JPEG_H = 64
+JPEG_QUALITY = 52
+
 AUDIO_SAMPLE_RATE = 16000
-AUDIO_CHUNK_SIZE = 512
+AUDIO_CHUNK_SIZE = 4096  # Gộp theo từng frame (~2666B/frame @ 12 FPS) -> giảm 5x overhead WS/TLS
 
 BAYER_4X4 = [
     [0, 8, 2, 10],
@@ -189,18 +194,31 @@ def qr_matrix_to_1bpp(
   return bytes(out), dim, dim
 
 
+def image_to_gray_jpeg(
+    raw_gray: bytes,
+    w: int = JPEG_W,
+    h: int = JPEG_H,
+    quality: int = JPEG_QUALITY,
+) -> bytes:
+  img = Image.frombytes("L", (w, h), raw_gray)
+  buf = io.BytesIO()
+  img.save(buf, format="JPEG", quality=quality, optimize=False)
+  return buf.getvalue()
+
+
 def generate_identicon_2bpp(name: str, w: int = 16, h: int = 16) -> bytes:
   h_val = int(hashlib.md5(name.encode("utf-8")).hexdigest()[:8], 16)
-  out = bytearray((w // 4) * h)
+  row_bytes = (w + 3) // 4
+  out = bytearray(row_bytes * h)
   for y in range(h):
     for x in range(w // 2):
       bit = (h_val >> ((y * 3 + x) % 29)) & 1
       shade = 0 if bit else 3
-      byte_l = y * 4 + (x >> 2)
+      byte_l = y * row_bytes + (x >> 2)
       shift_l = 6 - (2 * (x & 3))
       out[byte_l] |= shade << shift_l
       xr = w - 1 - x
-      byte_r = y * 4 + (xr >> 2)
+      byte_r = y * row_bytes + (xr >> 2)
       shift_r = 6 - (2 * (xr & 3))
       out[byte_r] |= shade << shift_r
   return bytes(out)
@@ -759,19 +777,38 @@ class TikTokQRLogin:
     return ""
 
 
+def _terminate_proc(proc: Optional[subprocess.Popen]):
+  if not proc:
+    return
+  try:
+    if proc.poll() is None:
+      proc.terminate()
+      try:
+        proc.wait(timeout=0.4)
+      except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=0.4)
+  except Exception:
+    pass
+
+
 class ClientSession:
 
   def __init__(self, send_packet_fn, client_id: str = "Client"):
     self._raw_send_packet = send_packet_fn
     self._send_lock = asyncio.Lock()
+    self._cmd_lock = asyncio.Lock()
     self.client_id = client_id
     self.current_feed: List[Dict[str, Any]] = []
     self.current_video_idx: int = 0
     self.is_playing: bool = True
+    self.use_jpeg: bool = False  # Tự bật khi firmware gửi CMD:READY|JPEG hoặc CMD:MODE|JPEG
     self.video_proc: Optional[subprocess.Popen] = None
     self.audio_proc: Optional[subprocess.Popen] = None
     self.stream_task: Optional[asyncio.Task] = None
+    self.comments_task: Optional[asyncio.Task] = None
     self.qr_poll_task: Optional[asyncio.Task] = None
+    self._play_gen: int = 0
     self.qr_service = TikTokQRLogin()
     self.is_active = True
     self.is_rotated: bool = False
@@ -799,6 +836,15 @@ class ClientSession:
     await self.send_text(f"TOAST|{msg}")
 
   async def stop_streaming_async(self):
+    self._play_gen += 1
+    if self.comments_task and not self.comments_task.done():
+      self.comments_task.cancel()
+      try:
+        await self.comments_task
+      except (asyncio.CancelledError, Exception):
+        pass
+    self.comments_task = None
+
     if self.stream_task and not self.stream_task.done():
       self.stream_task.cancel()
       try:
@@ -807,26 +853,23 @@ class ClientSession:
         pass
     self.stream_task = None
 
-    for proc in (self.video_proc, self.audio_proc):
-      if proc:
-        try:
-          proc.terminate()
-          proc.wait(timeout=0.2)
-        except Exception:
-          pass
+    v_proc, a_proc = self.video_proc, self.audio_proc
     self.video_proc = None
     self.audio_proc = None
+    if v_proc or a_proc:
+      await asyncio.to_thread(_terminate_proc, v_proc)
+      await asyncio.to_thread(_terminate_proc, a_proc)
 
   def stop_streaming(self):
+    self._play_gen += 1
+    if self.comments_task and not self.comments_task.done():
+      self.comments_task.cancel()
+    self.comments_task = None
     if self.stream_task and not self.stream_task.done():
       self.stream_task.cancel()
     self.stream_task = None
-    for proc in (self.video_proc, self.audio_proc):
-      if proc:
-        try:
-          proc.terminate()
-        except Exception:
-          pass
+    _terminate_proc(self.video_proc)
+    _terminate_proc(self.audio_proc)
     self.video_proc = None
     self.audio_proc = None
 
@@ -843,6 +886,7 @@ class ClientSession:
     if not play_url:
       return
 
+    my_gen = self._play_gen
     title = clean_utf8_bmp(video_info.get("title", "TikTok Video"))[:60]
     author = clean_utf8_bmp(
         video_info.get("author", {}).get("unique_id", "tiktok")
@@ -851,54 +895,66 @@ class ClientSession:
     cmts = format_compact_count(video_info.get("comment_count", 0))
     music = clean_utf8_bmp(
         video_info.get("music_info", {}).get("title", "Âm thanh gốc")
-    )[:30]
+    )[:40]
 
     dur = int(video_info.get("duration", 0))
     meta_line = f"META|{title}|@{author.lstrip('@')}|{likes}|{cmts}|{music}|0|{dur}"
     self.last_meta_line = meta_line
+    mode_tag = "JPEG" if self.use_jpeg else "2BPP"
     log(
         "STREAM",
-        f"[{self.client_id}] Phát Video [{self.current_video_idx}]: {title}",
+        f"[{self.client_id}] Phát Video [{self.current_video_idx}] ({mode_tag}): {title}",
     )
     await self.send_text(meta_line)
 
-    asyncio.create_task(
-        self._load_comments_background(video_info, author, play_url)
+    self.comments_task = asyncio.create_task(
+        self._load_comments_background(video_info, author, play_url, my_gen)
     )
-    self.stream_task = asyncio.create_task(self._stream_pipeline(play_url))
+    self.stream_task = asyncio.create_task(
+        self._stream_pipeline(play_url, my_gen)
+    )
 
-  async def _load_comments_background(self, video_info, author, play_url):
-    vid = video_info.get("video_id", video_info.get("id", ""))
-    web_post_url = (
-        f"https://www.tiktok.com/@{author.lstrip('@')}/video/{vid}"
-        if vid
-        else play_url
-    )
-    comments = await asyncio.to_thread(
-        TikTokService.fetch_comments, web_post_url, 25
-    )
-    if not self.is_active:
-      return
-    self.all_comments = comments
-    self.comments_sent_idx = min(12, len(comments))
-    await self.send_text("CMD:CLEAR")
-    for c in comments[: self.comments_sent_idx]:
-      if not self.is_active:
-        break
-      c_author = clean_utf8_bmp(c.get("user", {}).get("unique_id", "user"))
-      c_text = clean_utf8_bmp(c.get("text", ""))
-      c_likes = format_compact_count(c.get("digg_count", 0))
-      avt_bytes = generate_identicon_2bpp(c_author, 16, 16)
-      cmt_line = (
-          f"CMT|{c_author}|{c_text}|{c_likes}|0|0|vừa xong|1|0|0|1|100|0|0\n"
-          .encode("utf-8")
+  async def _load_comments_background(
+      self, video_info, author, play_url, my_gen: int
+  ):
+    try:
+      vid = video_info.get("video_id", video_info.get("id", ""))
+      web_post_url = (
+          f"https://www.tiktok.com/@{author.lstrip('@')}/video/{vid}"
+          if vid
+          else play_url
       )
-      await self.send_packet(PKT_TEXT, cmt_line + avt_bytes[:64])
+      comments = await asyncio.to_thread(
+          TikTokService.fetch_comments, web_post_url, 25
+      )
+      if not self.is_active or self._play_gen != my_gen:
+        return
+      self.all_comments = comments
+      self.comments_sent_idx = min(12, len(comments))
+      await self.send_text("CMD:CLEAR")
+      for c in comments[: self.comments_sent_idx]:
+        if not self.is_active or self._play_gen != my_gen:
+          break
+        c_author = clean_utf8_bmp(c.get("user", {}).get("unique_id", "user"))
+        c_text = clean_utf8_bmp(c.get("text", ""))
+        c_likes = format_compact_count(c.get("digg_count", 0))
+        avt_bytes = generate_identicon_2bpp(c_author, 16, 16)
+        cmt_line = (
+            f"CMT|{c_author}|{c_text}|{c_likes}|0|0|vừa xong|1|0|0|1|100|0|0\n"
+            .encode("utf-8")
+        )
+        await self.send_packet(PKT_TEXT, cmt_line + avt_bytes[:64])
+    except asyncio.CancelledError:
+      pass
 
-  async def _stream_pipeline(self, play_url: str):
+  async def _stream_pipeline(self, play_url: str, my_gen: int):
     video_proc = None
     audio_proc = None
     try:
+      use_jpeg = self.use_jpeg
+      out_w = JPEG_W if use_jpeg else FRAME_W
+      out_h = JPEG_H if use_jpeg else FRAME_H
+
       fake_agent = DEFAULT_HEADERS["User-Agent"]
       is_tiktok_url = any(
           k in play_url.lower() for k in ["tiktok", "byteoversea", "ibytedtos"]
@@ -910,6 +966,8 @@ class ClientSession:
       )
 
       net_opts = [
+          "-loglevel",
+          "error",
           "-headers",
           headers_str,
           "-reconnect",
@@ -926,9 +984,9 @@ class ClientSession:
 
       vf_prefix = "transpose=1," if self.is_rotated else ""
       vf_filter = (
-          f"{vf_prefix}scale={FRAME_W}:{FRAME_H}:"
+          f"{vf_prefix}scale={out_w}:{out_h}:"
           "force_original_aspect_ratio=decrease:flags=fast_bilinear,"
-          f"pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2,format=gray"
+          f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,format=gray"
       )
 
       video_cmd = [
@@ -978,21 +1036,29 @@ class ClientSession:
       self.audio_proc = audio_proc
 
       loop = asyncio.get_event_loop()
-      raw_frame_size = FRAME_W * FRAME_H
+      raw_frame_size = out_w * out_h
       frame_idx = 0
       INITIAL_BURST_FRAMES = 12
       start_stream_time = time.time()
 
-      while self.is_active and self.is_playing:
+      while self.is_active and self.is_playing and self._play_gen == my_gen:
         raw_gray = await loop.run_in_executor(
-            None, video_proc.stdout.read, raw_frame_size
+            None, read_stream_exact, video_proc.stdout, raw_frame_size
         )
         if not raw_gray or len(raw_gray) < raw_frame_size:
           break
+        if self._play_gen != my_gen or not self.is_active or not self.is_playing:
+          break
 
-        img = Image.frombytes("L", (FRAME_W, FRAME_H), raw_gray)
-        frame_2bpp = image_to_2bpp(img, FRAME_W, FRAME_H)
-        await self.send_packet(PKT_VIDEO, frame_2bpp)
+        if use_jpeg:
+          jpeg_bytes = await loop.run_in_executor(
+              None, image_to_gray_jpeg, raw_gray, out_w, out_h, JPEG_QUALITY
+          )
+          await self.send_packet(PKT_VIDEO_JPEG, jpeg_bytes)
+        else:
+          img = Image.frombytes("L", (out_w, out_h), raw_gray)
+          frame_2bpp = image_to_2bpp(img, out_w, out_h)
+          await self.send_packet(PKT_VIDEO, frame_2bpp)
 
         target_audio_samples = int(
             (frame_idx + 1) * AUDIO_SAMPLE_RATE / 12
@@ -1000,8 +1066,14 @@ class ClientSession:
         target_audio_bytes = target_audio_samples * 2
         frame_idx += 1
 
+        # Gửi audio PCM thành 1 gói gộp (~2666B/frame <= 4096B) -> giảm mạnh overhead WS/TLS
         audio_bytes_needed = target_audio_bytes
-        while audio_bytes_needed > 0 and self.is_active and self.is_playing:
+        while (
+            audio_bytes_needed > 0
+            and self.is_active
+            and self.is_playing
+            and self._play_gen == my_gen
+        ):
           chunk_to_read = min(AUDIO_CHUNK_SIZE, audio_bytes_needed)
           audio_chunk = await loop.run_in_executor(
               None, read_stream_exact, audio_proc.stdout, chunk_to_read
@@ -1022,7 +1094,7 @@ class ClientSession:
           sleep_time = max(0.002, expected_time - time.time())
           await asyncio.sleep(sleep_time)
 
-      if self.is_active and self.is_playing:
+      if self.is_active and self.is_playing and self._play_gen == my_gen:
         if frame_idx == 0:
           await self.send_toast("Đang chuyển nguồn phát...")
           self.is_playing = False
@@ -1030,22 +1102,21 @@ class ClientSession:
           if self.last_meta_line:
             await self.send_text(self.last_meta_line)
           await asyncio.sleep(0.25)
-          if self.is_active and self.is_playing:
+          if self.is_active and self.is_playing and self._play_gen == my_gen:
             self.stream_task = asyncio.create_task(
-                self._stream_pipeline(play_url)
+                self._stream_pipeline(play_url, my_gen)
             )
     except asyncio.CancelledError:
       pass
     except Exception as e:
       log("STREAM_ERR", f"[{self.client_id}] Pipeline error: {e}")
     finally:
-      for proc in (video_proc, audio_proc):
-        if proc:
-          try:
-            proc.terminate()
-            proc.wait(timeout=0.2)
-          except Exception:
-            pass
+      await asyncio.to_thread(_terminate_proc, video_proc)
+      await asyncio.to_thread(_terminate_proc, audio_proc)
+      if self.video_proc is video_proc:
+        self.video_proc = None
+      if self.audio_proc is audio_proc:
+        self.audio_proc = None
 
   async def handle_command(self, cmd_line: str):
     cmd_line = cmd_line.strip()
@@ -1053,136 +1124,167 @@ class ClientSession:
       return
     log("CMD", f"[{self.client_id}] Nhận lệnh: '{cmd_line}'")
 
-    if cmd_line == "CMD:READY" or cmd_line == "CMD:FEED":
-      await self.send_toast("Đang tải Đề xuất...")
-      self.is_playing = True
-      self.current_feed = await asyncio.to_thread(TikTokService.fetch_feed, 12)
-      self.current_video_idx = 0
-      await self.play_current_video()
+    # Xử lý các lệnh đổi chế độ video ngay cả khi đang chạy
+    if cmd_line == "CMD:MODE|JPEG":
+      self.use_jpeg = True
+      return
+    if cmd_line == "CMD:MODE|2BPP":
+      self.use_jpeg = False
+      return
 
-    elif cmd_line == "CMD:NEXT_VIDEO":
-      self.is_playing = True
-      if self.current_video_idx + 1 < len(self.current_feed):
-        self.current_video_idx += 1
-      else:
-        new_items = await asyncio.to_thread(TikTokService.fetch_feed, 10)
-        if new_items:
-          self.current_feed.extend(new_items)
+    async with self._cmd_lock:
+      if not self.is_active:
+        return
+
+      if cmd_line.startswith("CMD:READY") or cmd_line in (
+          "CMD:FEED",
+          "CMD:FOLLOWING",
+      ):
+        if "|JPEG" in cmd_line:
+          self.use_jpeg = True
+        await self.send_toast(
+            "Đang tải Đang Follow..."
+            if cmd_line == "CMD:FOLLOWING"
+            else "Đang tải Đề xuất..."
+        )
+        self.is_playing = True
+        self.current_feed = await asyncio.to_thread(TikTokService.fetch_feed, 12)
+        self.current_video_idx = 0
+        await self.play_current_video()
+
+      elif cmd_line == "CMD:NEXT_VIDEO":
+        self.is_playing = True
+        if self.current_video_idx + 1 < len(self.current_feed):
           self.current_video_idx += 1
         else:
-          self.current_video_idx = 0
-      await self.play_current_video()
-
-    elif cmd_line == "CMD:PREV_VIDEO":
-      self.is_playing = True
-      if self.current_video_idx > 0:
-        self.current_video_idx -= 1
-      else:
-        self.current_video_idx = max(0, len(self.current_feed) - 1)
-      await self.play_current_video()
-
-    elif cmd_line == "CMD:TOGGLE_PLAY":
-      self.is_playing = not self.is_playing
-      if self.is_playing and (not self.stream_task or self.stream_task.done()):
+          new_items = await asyncio.to_thread(TikTokService.fetch_feed, 10)
+          if new_items:
+            self.current_feed.extend(new_items)
+            self.current_video_idx += 1
+          else:
+            self.current_video_idx = 0
         await self.play_current_video()
-      elif not self.is_playing:
+
+      elif cmd_line == "CMD:PREV_VIDEO":
+        self.is_playing = True
+        if self.current_video_idx > 0:
+          self.current_video_idx -= 1
+        else:
+          self.current_video_idx = max(0, len(self.current_feed) - 1)
+        await self.play_current_video()
+
+      elif cmd_line == "CMD:TOGGLE_PLAY":
+        self.is_playing = not self.is_playing
+        if self.is_playing and (
+            not self.stream_task or self.stream_task.done()
+        ):
+          await self.play_current_video()
+        elif not self.is_playing:
+          await self.stop_streaming_async()
+
+      elif cmd_line == "CMD:LIKE_VIDEO":
+        await self.send_toast("Đã thả tim video ♥")
+
+      elif cmd_line.startswith("CMD:SEARCH|"):
+        query = cmd_line.split("|", 1)[1].strip()
+        await self.stop_streaming_async()
+        await self.send_text("CMD:LOADING|1")
+        await self.send_toast(f"Đang tìm: {query[:16]}...")
+        results = await asyncio.to_thread(
+            TikTokService.search_videos, query, 12
+        )
+        await self.send_text("CMD:LOADING|0")
+        if results:
+          self.current_feed = results
+          self.current_video_idx = 0
+          await self.send_toast(f"Tìm thấy {len(results)} video!")
+          await self.play_current_video()
+        else:
+          await self.send_toast("Không tìm thấy video")
+
+      elif cmd_line.startswith("CMD:PROFILE|"):
+        parts = cmd_line.split("|")
+        username = (
+            parts[1].strip() if len(parts) > 1 and parts[1].strip() else ""
+        )
+        if not username and self.current_feed:
+          cur = self.current_feed[
+              min(self.current_video_idx, len(self.current_feed) - 1)
+          ]
+          username = cur.get("author", {}).get("unique_id", "tiktok")
+        await self.handle_profile_request(username or "tiktok")
+
+      elif cmd_line.startswith("CMD:PLAY_GRID|"):
+        video_id = cmd_line.split("|", 1)[1].strip()
+        for idx, item in enumerate(self.current_feed):
+          if str(item.get("id", "")) == video_id:
+            self.current_video_idx = idx
+            await self.play_current_video()
+            break
+
+      elif cmd_line == "CMD:PAUSE":
+        self.is_playing = False
         await self.stop_streaming_async()
 
-    elif cmd_line == "CMD:LIKE_VIDEO":
-      await self.send_toast("Đã thả tim video ♥")
-
-    elif cmd_line.startswith("CMD:SEARCH|"):
-      query = cmd_line.split("|", 1)[1].strip()
-      await self.stop_streaming_async()
-      await self.send_text("CMD:LOADING|1")
-      await self.send_toast(f"Đang tìm: {query[:16]}...")
-      results = await asyncio.to_thread(TikTokService.search_videos, query, 12)
-      await self.send_text("CMD:LOADING|0")
-      if results:
-        self.current_feed = results
-        self.current_video_idx = 0
-        await self.send_toast(f"Tìm thấy {len(results)} video!")
-        await self.play_current_video()
-      else:
-        await self.send_toast("Không tìm thấy video")
-
-    elif cmd_line.startswith("CMD:PROFILE|"):
-      parts = cmd_line.split("|")
-      username = parts[1].strip() if len(parts) > 1 and parts[1].strip() else ""
-      if not username and self.current_feed:
-        cur = self.current_feed[
-            min(self.current_video_idx, len(self.current_feed) - 1)
-        ]
-        username = cur.get("author", {}).get("unique_id", "tiktok")
-      await self.handle_profile_request(username or "tiktok")
-
-    elif cmd_line.startswith("CMD:PLAY_GRID|"):
-      video_id = cmd_line.split("|", 1)[1].strip()
-      for idx, item in enumerate(self.current_feed):
-        if str(item.get("id", "")) == video_id:
-          self.current_video_idx = idx
+      elif cmd_line == "CMD:RESUME":
+        self.is_playing = True
+        if not self.stream_task or self.stream_task.done():
           await self.play_current_video()
-          break
 
-    elif cmd_line == "CMD:PAUSE":
-      self.is_playing = False
-      await self.stop_streaming_async()
+      elif cmd_line == "CMD:TOGGLE_ROTATE":
+        self.is_rotated = not self.is_rotated
+        if self.is_playing:
+          await self.play_current_video()
 
-    elif cmd_line == "CMD:RESUME":
-      self.is_playing = True
-      if not self.stream_task or self.stream_task.done():
-        await self.play_current_video()
+      elif cmd_line.startswith("CMD:GET_FULL_IMG|"):
+        await self.send_text("IMG_FULL|0|0|1|100|0|0")
+        await self.send_toast("Không có ảnh đầy đủ")
 
-    elif cmd_line == "CMD:TOGGLE_ROTATE":
-      self.is_rotated = not self.is_rotated
-      if self.is_playing:
-        await self.play_current_video()
+      elif cmd_line.startswith("CMD:COMMENT_VIDEO|"):
+        text = clean_utf8_bmp(cmd_line.split("|", 1)[1])
+        await self.send_toast("Đã đăng bình luận!")
+        avt_bytes = generate_identicon_2bpp("Ban", 16, 16)
+        cmt_line = f"CMT|Bạn|{text}|1|0|0|vừa xong|1|0|0|1|100|0|0\n".encode(
+            "utf-8"
+        )
+        await self.send_packet(PKT_TEXT, cmt_line + avt_bytes[:64])
 
-    elif cmd_line.startswith("CMD:COMMENT_VIDEO|"):
-      text = clean_utf8_bmp(cmd_line.split("|", 1)[1])
-      await self.send_toast("Đã đăng bình luận!")
-      avt_bytes = generate_identicon_2bpp("Ban", 16, 16)
-      cmt_line = f"CMT|Bạn|{text}|1|0|0|vừa xong|1|0|0|1|100|0|0\n".encode(
-          "utf-8"
-      )
-      await self.send_packet(PKT_TEXT, cmt_line + avt_bytes[:64])
+      elif cmd_line.startswith("CMD:REPLY|"):
+        parts = cmd_line.split("|")
+        author = parts[1] if len(parts) > 1 else "user"
+        reply_text = (
+            parts[3]
+            if len(parts) > 3
+            else (parts[2] if len(parts) > 2 else "")
+        )
+        clean_reply = clean_utf8_bmp(f"@{author} {reply_text}")
+        await self.send_toast("Đã gửi phản hồi!")
+        avt_bytes = generate_identicon_2bpp("Ban", 16, 16)
+        cmt_line = (
+            f"CMT|Bạn|{clean_reply}|1|0|1|vừa xong|1|0|0|1|100|0|0\n".encode(
+                "utf-8"
+            )
+        )
+        await self.send_packet(PKT_TEXT, cmt_line + avt_bytes[:64])
 
-    elif cmd_line.startswith("CMD:REPLY|"):
-      parts = cmd_line.split("|")
-      author = parts[1] if len(parts) > 1 else "user"
-      reply_text = (
-          parts[3]
-          if len(parts) > 3
-          else (parts[2] if len(parts) > 2 else "")
-      )
-      clean_reply = clean_utf8_bmp(f"@{author} {reply_text}")
-      await self.send_toast("Đã gửi phản hồi!")
-      avt_bytes = generate_identicon_2bpp("Ban", 16, 16)
-      cmt_line = (
-          f"CMT|Bạn|{clean_reply}|1|0|1|vừa xong|1|0|0|1|100|0|0\n".encode(
-              "utf-8"
-          )
-      )
-      await self.send_packet(PKT_TEXT, cmt_line + avt_bytes[:64])
+      elif cmd_line == "CMD:CMT:LOAD_MORE" or cmd_line.startswith(
+          "CMD:VIEW_MORE|"
+      ):
+        await self.handle_load_more_comments()
 
-    elif cmd_line == "CMD:CMT:LOAD_MORE" or cmd_line.startswith(
-        "CMD:VIEW_MORE|"
-    ):
-      await self.handle_load_more_comments()
+      elif cmd_line == "CMD:LOGIN_QR" or cmd_line == "CMD:LOGIN_REFRESH":
+        await self.handle_login_qr()
 
-    elif cmd_line == "CMD:LOGIN_QR" or cmd_line == "CMD:LOGIN_REFRESH":
-      await self.handle_login_qr()
-
-    elif cmd_line == "CMD:LOGIN_CONFIRM":
-      self.qr_service.status = "confirmed"
-      await self.send_text("QR_STATUS|confirmed|Đăng nhập thành công!")
-      await self.send_toast("Đăng nhập thành công!")
-      u = (
-          self.qr_service.confirmed_username
-          if self.qr_service.confirmed_username
-          else "tiktok"
-      )
-      await self.handle_profile_request(u)
+      elif cmd_line == "CMD:LOGIN_CONFIRM":
+        self.qr_service.status = "confirmed"
+        await self.send_text("QR_STATUS|confirmed|Đăng nhập thành công!")
+        await self.send_toast("Đăng nhập thành công!")
+        u = (
+            self.qr_service.confirmed_username
+            if self.qr_service.confirmed_username
+            else "tiktok"
+        )
+        await self.handle_profile_request(u)
 
   async def handle_load_more_comments(self):
     if not self.all_comments or self.comments_sent_idx >= len(
@@ -1356,6 +1458,8 @@ async def websocket_endpoint(websocket: WebSocket):
     log("WS_ERR", f"[{cid}] WebSocket error: {e}")
   finally:
     session.is_active = False
+    if session.qr_poll_task and not session.qr_poll_task.done():
+      session.qr_poll_task.cancel()
     await session.stop_streaming_async()
 
 
