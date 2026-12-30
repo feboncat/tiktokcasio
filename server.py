@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -36,16 +37,15 @@ FRAME_BYTES = ((FRAME_W + 3) // 4) * FRAME_H
 JPEG_W = 160
 JPEG_H = 64
 JPEG_QUALITY = 52
+JPEG_FPS = 15
 
 AUDIO_SAMPLE_RATE = 16000
-AUDIO_CHUNK_SIZE = 4096  # Gộp theo từng frame (~2666B/frame @ 12 FPS) -> giảm 5x overhead WS/TLS
+AUDIO_CHUNK_SIZE = 4096  # Gộp theo từng frame (~2134B/frame @ 15 FPS) -> giảm mạnh overhead WS/TLS
 
-# Credit-based burst & pre-fetch config (kiểu TikTok thật)
-INIT_BURST_CREDITS = 60     # Bắn ngay 5s đầu ở tốc độ tối đa (60 frames @ 12 FPS)
-MAX_WINDOW_CREDITS = 72     # Trần đệm trên ESP32 (~6s, luôn < 120 frames ring buffer)
-PREFETCH_TARGET_FRAMES = 72 # Prefetch sẵn 6s đầu của video kế tiếp (~260 KB/video)
-MAX_CACHE_FRAMES = 300      # Cache tối đa 25s trong RAM (~1.1 MB)
-MAX_CACHE_ENTRIES = 3       # Giữ tối đa 3 video (prev, current, next)
+# Credit-based burst & local-MP4 cache config (1 ffmpeg duy nhất, không cắt cụt video)
+INIT_BURST_CREDITS = 75     # Bắn ngay 5s đầu ở tốc độ tối đa (75 frames @ 15 FPS)
+MAX_WINDOW_CREDITS = 90     # Trần đệm trên ESP32 (~6s, luôn < 120 frames ring buffer)
+MAX_CACHE_ENTRIES = 3       # Giữ tối đa 3 file MP4/PCM tạm (prev, current, next)
 
 BAYER_4X4 = [
     [0, 8, 2, 10],
@@ -1053,51 +1053,175 @@ def _terminate_proc(proc: Optional[subprocess.Popen]):
     pass
 
 
-class VideoCacheEntry:
-  """Lưu trữ pre-fetch đầu video (GrayJPEG + PCM) để chuyển tức thì; video dài sẽ nối live ffmpeg tiếp."""
+def _safe_remove(path: str):
+  if path and os.path.exists(path):
+    try:
+      os.remove(path)
+    except Exception:
+      pass
 
-  def __init__(self, key: str, play_url: str, cover_url: str, is_rotated: bool):
+
+def _probe_video_size(mp4_path: str) -> tuple[int, int]:
+  """Đọc kích thước hiển thị (width, height) thật của file MP4 cục bộ (< 15ms)."""
+  try:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+        "-of",
+        "json",
+        mp4_path,
+    ]
+    out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=4)
+    info = json.loads(out.decode("utf-8", errors="ignore"))
+    streams = info.get("streams", [])
+    if streams:
+      st = streams[0]
+      w = int(st.get("width", 0) or 0)
+      h = int(st.get("height", 0) or 0)
+      rot = 0
+      tags = st.get("tags") or {}
+      if "rotate" in tags:
+        try:
+          rot = int(float(tags["rotate"]))
+        except Exception:
+          pass
+      for sd in st.get("side_data_list") or []:
+        if "rotation" in sd:
+          try:
+            rot = int(float(sd["rotation"]))
+          except Exception:
+            pass
+      if abs(rot) % 180 == 90:
+        w, h = h, w
+      if w > 0 and h > 0:
+        return w, h
+  except Exception:
+    pass
+  return 576, 1024  # Mặc định tỉ lệ 9:16 của TikTok
+
+
+def _download_and_prepare_sync(
+    play_url: str, key: str
+) -> Optional[Dict[str, Any]]:
+  """Tải MP4 1 lần về /tmp -> đo tỉ lệ -> tách PCM 1 lần (< 40ms). Không mở 2 luồng CDN!"""
+  safe_key = hashlib.md5(f"{key}:{time.time()}".encode("utf-8")).hexdigest()[:12]
+  tmp_dir = tempfile.gettempdir()
+  mp4_path = os.path.join(tmp_dir, f"febon_tt_{safe_key}.mp4")
+  pcm_path = os.path.join(tmp_dir, f"febon_tt_{safe_key}.pcm")
+
+  try:
+    fake_agent = DEFAULT_HEADERS["User-Agent"]
+    is_tiktok_url = any(
+        k in play_url.lower() for k in ["tiktok", "byteoversea", "ibytedtos"]
+    )
+    dl_headers = {"User-Agent": fake_agent}
+    if is_tiktok_url:
+      dl_headers["Referer"] = "https://www.tiktok.com/"
+
+    with http_session.get(
+        play_url, headers=dl_headers, stream=True, timeout=(6, 20)
+    ) as r:
+      if r.status_code != 200:
+        log("DL_ERR", f"HTTP {r.status_code} khi tải MP4 {key}")
+        return None
+      total = 0
+      max_bytes = 25 * 1024 * 1024  # Giới hạn an toàn 25MB/video
+      with open(mp4_path, "wb") as f:
+        for chunk in r.iter_content(chunk_size=65536):
+          if not chunk:
+            continue
+          f.write(chunk)
+          total += len(chunk)
+          if total >= max_bytes:
+            break
+
+    if total < 4096:
+      _safe_remove(mp4_path)
+      return None
+
+    src_w, src_h = _probe_video_size(mp4_path)
+    # Video dọc (9:16) luôn encode sẵn transpose=1 (114x64 siêu nét), ESP32 tự lật 0ms!
+    src_rot = 1 if src_h > src_w else 0
+    if src_rot == 1:
+      content_w = min(JPEG_W, max(16, int(round(JPEG_H * (src_h / src_w)))))
+    else:
+      content_w = min(JPEG_W, max(16, int(round(JPEG_H * (src_w / src_h)))))
+
+    # Tách toàn bộ audio 1 lần từ file cục bộ ra .pcm (tốn ~20-50ms, giúp chỉ chạy 1 ffmpeg duy nhất khi phát!)
+    pcm_cmd = [
+        "ffmpeg",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        mp4_path,
+        "-vn",
+        "-acodec",
+        "pcm_s16le",
+        "-ac",
+        "1",
+        "-ar",
+        f"{AUDIO_SAMPLE_RATE}",
+        "-f",
+        "s16le",
+        pcm_path,
+    ]
+    subprocess.run(
+        pcm_cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+    )
+    if not os.path.exists(pcm_path) or os.path.getsize(pcm_path) == 0:
+      _safe_remove(pcm_path)
+      pcm_path = ""
+
+    return {
+        "mp4_path": mp4_path,
+        "pcm_path": pcm_path,
+        "src_w": src_w,
+        "src_h": src_h,
+        "src_rot": src_rot,
+        "content_w": content_w,
+    }
+  except Exception as e:
+    log("DL_ERR", f"Lỗi tải/chuẩn bị MP4 ({key}): {e}")
+    _safe_remove(mp4_path)
+    _safe_remove(pcm_path)
+    return None
+
+
+class LocalVideoMedia:
+  """File MP4 + PCM đã tải sẵn trên đĩa tạm (/tmp) để phát 1 ffmpeg duy nhất, không bao giờ cắt cụt."""
+
+  def __init__(self, key: str, play_url: str, cover_url: str):
     self.key = key
     self.play_url = play_url
     self.cover_url = cover_url
-    self.is_rotated = is_rotated
-    self.frames: List[tuple[bytes, bytes]] = []  # (jpeg_bytes, pcm_bytes)
+    self.mp4_path: str = ""
+    self.pcm_path: str = ""
+    self.src_rot: int = 1
+    self.content_w: int = 114
     self.cover_jpeg: Optional[bytes] = None
-    self.done: bool = False  # True CHỈ khi toàn bộ video <= MAX_CACHE_FRAMES đã đọc hết tự nhiên tới EOF!
+    self.ready: bool = False
     self.failed: bool = False
     self.last_used: float = time.time()
-    self.new_data_event: asyncio.Event = asyncio.Event()
-    self.prefetch_task: Optional[asyncio.Task] = None
-    self.prefetch_vproc: Optional[subprocess.Popen] = None
-    self.prefetch_aproc: Optional[subprocess.Popen] = None
-    self.stop_flag: bool = False
+    self.ready_event: asyncio.Event = asyncio.Event()
+    self.prepare_task: Optional[asyncio.Task] = None
 
-  def stop_producer(self):
-    self.stop_flag = True
-    self.new_data_event.set()
-    if self.prefetch_task and not self.prefetch_task.done():
-      self.prefetch_task.cancel()
-    _terminate_proc(self.prefetch_vproc)
-    _terminate_proc(self.prefetch_aproc)
-    self.prefetch_vproc = None
-    self.prefetch_aproc = None
-
-  async def stop_producer_async(self):
-    self.stop_flag = True
-    self.new_data_event.set()
-    if self.prefetch_task and not self.prefetch_task.done():
-      self.prefetch_task.cancel()
-      try:
-        await self.prefetch_task
-      except (asyncio.CancelledError, Exception):
-        pass
-    self.prefetch_task = None
-    vp, ap = self.prefetch_vproc, self.prefetch_aproc
-    self.prefetch_vproc = None
-    self.prefetch_aproc = None
-    if vp or ap:
-      await asyncio.to_thread(_terminate_proc, vp)
-      await asyncio.to_thread(_terminate_proc, ap)
+  def cleanup(self):
+    if self.prepare_task and not self.prepare_task.done():
+      self.prepare_task.cancel()
+    self.ready_event.set()
+    _safe_remove(self.mp4_path)
+    _safe_remove(self.pcm_path)
+    self.mp4_path = ""
+    self.pcm_path = ""
 
 
 class ClientSession:
@@ -1110,7 +1234,7 @@ class ClientSession:
     self.current_feed: List[Dict[str, Any]] = []
     self.current_video_idx: int = 0
     self.is_playing: bool = True
-    self.use_jpeg: bool = False  # Tự bật khi firmware gửi CMD:MODE|JPEG hoặc CMD:READY|JPEG
+    self.use_jpeg: bool = False
     self.video_proc: Optional[subprocess.Popen] = None
     self.audio_proc: Optional[subprocess.Popen] = None
     self.stream_task: Optional[asyncio.Task] = None
@@ -1118,8 +1242,8 @@ class ClientSession:
     self.cover_task: Optional[asyncio.Task] = None
     self.qr_poll_task: Optional[asyncio.Task] = None
     self._play_gen: int = 0
-    self._video_cache: Dict[str, VideoCacheEntry] = {}
-    self._active_entry: Optional[VideoCacheEntry] = None
+    self._media_cache: Dict[str, LocalVideoMedia] = {}
+    self._active_media: Optional[LocalVideoMedia] = None
     self._stream_credits: int = INIT_BURST_CREDITS
     self._credit_event: asyncio.Event = asyncio.Event()
     self._credit_event.set()
@@ -1128,70 +1252,86 @@ class ClientSession:
     self.is_rotated: bool = False
     self.all_comments: List[Dict[str, Any]] = []
     self.comments_sent_idx: int = 0
+    self._comments_loaded_vid: str = ""
     self._avatar_cache: Dict[str, bytes] = {}
     self._comment_media_map: Dict[tuple[str, str], str] = {}
     self.last_meta_line: str = ""
 
-  def _make_cache_key(self, video_info: Dict[str, Any]) -> str:
-    vid = str(video_info.get("video_id") or video_info.get("id") or "")
-    rot = "R" if self.is_rotated else "N"
-    return f"{vid}:{rot}"
+  def _make_media_key(self, video_info: Dict[str, Any]) -> str:
+    return str(video_info.get("video_id") or video_info.get("id") or "")
 
   def _evict_cache_if_needed(self, keep_keys: Optional[set] = None):
     keep_keys = keep_keys or set()
-    while len(self._video_cache) > MAX_CACHE_ENTRIES:
+    while len(self._media_cache) > MAX_CACHE_ENTRIES:
       candidates = [
-          (k, e)
-          for k, e in self._video_cache.items()
-          if k not in keep_keys and e is not self._active_entry
+          (k, m)
+          for k, m in self._media_cache.items()
+          if k not in keep_keys and m is not self._active_media
       ]
       if not candidates:
         break
-      oldest_k, oldest_e = min(candidates, key=lambda kv: kv[1].last_used)
-      oldest_e.stop_producer()
-      del self._video_cache[oldest_k]
+      oldest_k, oldest_m = min(candidates, key=lambda kv: kv[1].last_used)
+      oldest_m.cleanup()
+      del self._media_cache[oldest_k]
 
   def _clear_all_cache(self):
-    for e in list(self._video_cache.values()):
-      e.stop_producer()
-    self._video_cache.clear()
-    self._active_entry = None
+    for m in list(self._media_cache.values()):
+      m.cleanup()
+    self._media_cache.clear()
+    self._active_media = None
 
-  def _get_or_create_entry(
-      self, video_info: Dict[str, Any], start_prefetch: bool = False
-  ) -> VideoCacheEntry:
-    key = self._make_cache_key(video_info)
-    entry = self._video_cache.get(key)
-    if entry and not entry.failed:
-      entry.last_used = time.time()
-      if (
-          start_prefetch
-          and not entry.done
-          and len(entry.frames) < PREFETCH_TARGET_FRAMES
-          and (entry.prefetch_task is None or entry.prefetch_task.done())
-      ):
-        entry.stop_flag = False
-        entry.prefetch_task = asyncio.create_task(
-            self._run_prefetch_producer(entry)
-        )
-      return entry
-    if entry:
-      entry.stop_producer()
-    entry = VideoCacheEntry(
+  def _get_or_prepare_media(
+      self, video_info: Dict[str, Any]
+  ) -> LocalVideoMedia:
+    key = self._make_media_key(video_info)
+    m = self._media_cache.get(key)
+    if m and not m.failed:
+      m.last_used = time.time()
+      if not m.ready and (m.prepare_task is None or m.prepare_task.done()):
+        m.prepare_task = asyncio.create_task(self._prepare_media_async(m))
+      return m
+    if m:
+      m.cleanup()
+    m = LocalVideoMedia(
         key=key,
         play_url=video_info.get("play", ""),
         cover_url=video_info.get("cover", ""),
-        is_rotated=self.is_rotated,
     )
-    self._video_cache[key] = entry
-    if start_prefetch:
-      entry.prefetch_task = asyncio.create_task(
-          self._run_prefetch_producer(entry)
-      )
+    self._media_cache[key] = m
+    m.prepare_task = asyncio.create_task(self._prepare_media_async(m))
     self._evict_cache_if_needed({key})
-    return entry
+    return m
 
-  def _start_prefetch_next(self):
+  async def _prepare_media_async(self, media: LocalVideoMedia):
+    try:
+      if media.cover_url and media.cover_jpeg is None:
+        asyncio.create_task(self._populate_media_cover(media))
+      res = await asyncio.to_thread(
+          _download_and_prepare_sync, media.play_url, media.key
+      )
+      if not self.is_active:
+        if res:
+          _safe_remove(res["mp4_path"])
+          _safe_remove(res["pcm_path"])
+        return
+      if res:
+        media.mp4_path = res["mp4_path"]
+        media.pcm_path = res["pcm_path"]
+        media.src_rot = res["src_rot"]
+        media.content_w = res["content_w"]
+        media.ready = True
+      else:
+        media.failed = True
+    except asyncio.CancelledError:
+      pass
+    except Exception as e:
+      log("DL_ERR", f"[{self.client_id}] Prepare media err: {e}")
+      media.failed = True
+    finally:
+      media.ready_event.set()
+
+  def _prefetch_next_mp4(self):
+    """Chỉ tải ngầm file MP4 + tách PCM cho video #i+1 (0% tải ffmpeg video nền!)."""
     if not self.use_jpeg or not self.is_active or not self.current_feed:
       return
     next_idx = self.current_video_idx + 1
@@ -1200,178 +1340,27 @@ class ClientSession:
     next_info = self.current_feed[next_idx]
     if not next_info.get("play"):
       return
-    key = self._make_cache_key(next_info)
-    if key in self._video_cache and not self._video_cache[key].failed:
+    key = self._make_media_key(next_info)
+    if key in self._media_cache and not self._media_cache[key].failed:
       return
     keep = {key}
-    if self._active_entry:
-      keep.add(self._active_entry.key)
+    if self._active_media:
+      keep.add(self._active_media.key)
     self._evict_cache_if_needed(keep)
     log(
         "PREFETCH",
-        f"[{self.client_id}] Prefetch ngầm Video [{next_idx}]: {next_info.get('title', '')[:32]}",
+        f"[{self.client_id}] Tải trước MP4 Video [{next_idx}]: {next_info.get('title', '')[:32]}",
     )
-    self._get_or_create_entry(next_info, start_prefetch=True)
+    self._get_or_prepare_media(next_info)
 
-  def _spawn_ffmpeg_pair(
-      self, play_url: str, is_rotated: bool, seek_sec: float = 0.0
-  ) -> tuple[subprocess.Popen, subprocess.Popen]:
-    fake_agent = DEFAULT_HEADERS["User-Agent"]
-    is_tiktok_url = any(
-        k in play_url.lower() for k in ["tiktok", "byteoversea", "ibytedtos"]
-    )
-    headers_str = (
-        f"Referer: https://www.tiktok.com/\r\nUser-Agent: {fake_agent}\r\n"
-        if is_tiktok_url
-        else f"User-Agent: {fake_agent}\r\n"
-    )
-    net_opts = [
-        "-loglevel",
-        "error",
-        "-headers",
-        headers_str,
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "5",
-        "-rw_timeout",
-        "15000000",
-        "-user_agent",
-        fake_agent,
-    ]
-    seek_opts = ["-ss", f"{seek_sec:.3f}"] if seek_sec > 0.05 else []
-    vf_prefix = "transpose=1," if is_rotated else ""
-    vf_filter = (
-        f"{vf_prefix}scale={JPEG_W}:{JPEG_H}:"
-        "force_original_aspect_ratio=decrease:flags=fast_bilinear,"
-        f"pad={JPEG_W}:{JPEG_H}:(ow-iw)/2:(oh-ih)/2,format=gray"
-    )
-    video_cmd = [
-        "ffmpeg",
-        "-threads",
-        "1",
-        *net_opts,
-        *seek_opts,
-        "-i",
-        play_url,
-        "-vf",
-        vf_filter,
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "gray",
-        "-r",
-        "12",
-        "-an",
-        "-",
-    ]
-    audio_cmd = [
-        "ffmpeg",
-        "-threads",
-        "1",
-        *net_opts,
-        *seek_opts,
-        "-i",
-        play_url,
-        "-vn",
-        "-acodec",
-        "pcm_s16le",
-        "-ac",
-        "1",
-        "-ar",
-        f"{AUDIO_SAMPLE_RATE}",
-        "-f",
-        "s16le",
-        "-",
-    ]
-    vp = subprocess.Popen(
-        video_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-    )
-    ap = subprocess.Popen(
-        audio_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-    )
-    return vp, ap
-
-  async def _run_prefetch_producer(self, entry: VideoCacheEntry):
-    """Chỉ tải nhanh PREFETCH_TARGET_FRAMES (6s đầu) rồi đóng ffmpeg ngay -> KHÔNG bị CDN cắt idle pipe."""
-    video_proc = None
-    audio_proc = None
-    try:
-      if entry.cover_url and entry.cover_jpeg is None:
-        asyncio.create_task(self._populate_entry_cover(entry))
-
-      video_proc, audio_proc = self._spawn_ffmpeg_pair(
-          entry.play_url, entry.is_rotated, seek_sec=0.0
-      )
-      entry.prefetch_vproc = video_proc
-      entry.prefetch_aproc = audio_proc
-
-      loop = asyncio.get_event_loop()
-      raw_frame_size = JPEG_W * JPEG_H
-      frame_idx = len(entry.frames)
-      hit_natural_eof = False
-
-      while (
-          self.is_active
-          and not entry.stop_flag
-          and len(entry.frames) < PREFETCH_TARGET_FRAMES
-      ):
-        raw_gray = await loop.run_in_executor(
-            None, read_stream_exact, video_proc.stdout, raw_frame_size
-        )
-        if not raw_gray or len(raw_gray) < raw_frame_size:
-          hit_natural_eof = True
-          break
-        if entry.stop_flag or not self.is_active:
-          break
-
-        jpeg_bytes = await loop.run_in_executor(
-            None, image_to_gray_jpeg, raw_gray, JPEG_W, JPEG_H, JPEG_QUALITY
-        )
-        target_audio_samples = int(
-            (frame_idx + 1) * AUDIO_SAMPLE_RATE / 12
-        ) - int(frame_idx * AUDIO_SAMPLE_RATE / 12)
-        target_audio_bytes = target_audio_samples * 2
-        pcm_bytes = await loop.run_in_executor(
-            None, read_stream_exact, audio_proc.stdout, target_audio_bytes
-        )
-        if len(pcm_bytes) % 2 != 0:
-          pcm_bytes = pcm_bytes[:-1]
-        frame_idx += 1
-
-        entry.frames.append((jpeg_bytes, pcm_bytes))
-        entry.new_data_event.set()
-
-      if hit_natural_eof and not entry.stop_flag:
-        if len(entry.frames) == 0:
-          entry.failed = True
-        else:
-          entry.done = True
-      entry.new_data_event.set()
-    except asyncio.CancelledError:
-      pass
-    except Exception as e:
-      log("CACHE_ERR", f"[{self.client_id}] Prefetch error: {e}")
-      entry.new_data_event.set()
-    finally:
-      await asyncio.to_thread(_terminate_proc, video_proc)
-      await asyncio.to_thread(_terminate_proc, audio_proc)
-      if entry.prefetch_vproc is video_proc:
-        entry.prefetch_vproc = None
-      if entry.prefetch_aproc is audio_proc:
-        entry.prefetch_aproc = None
-      entry.new_data_event.set()
-
-  async def _populate_entry_cover(self, entry: VideoCacheEntry):
-    if not entry.cover_url or entry.cover_jpeg is not None:
+  async def _populate_media_cover(self, media: LocalVideoMedia):
+    if not media.cover_url or media.cover_jpeg is not None:
       return
     cover = await asyncio.to_thread(
-        TikTokService.fetch_cover_jpeg, entry.cover_url, JPEG_W, JPEG_H, 45
+        TikTokService.fetch_cover_jpeg, media.cover_url, JPEG_W, JPEG_H, 45
     )
     if cover:
-      entry.cover_jpeg = cover
+      media.cover_jpeg = cover
 
   async def send_packet(self, pkt_type: int, data: bytes):
     if not self.is_active:
@@ -1394,7 +1383,7 @@ class ClientSession:
 
   async def stop_streaming_async(self):
     self._play_gen += 1
-    self._active_entry = None
+    self._active_media = None
     self._credit_event.set()
 
     for attr in ("comments_task", "cover_task", "stream_task"):
@@ -1416,7 +1405,7 @@ class ClientSession:
 
   def stop_streaming(self):
     self._play_gen += 1
-    self._active_entry = None
+    self._active_media = None
     self._credit_event.set()
     for attr in ("comments_task", "cover_task", "stream_task"):
       t = getattr(self, attr, None)
@@ -1442,88 +1431,52 @@ class ClientSession:
       return
 
     my_gen = self._play_gen
-    title = clean_utf8_bmp(video_info.get("title", "TikTok Video"))[:60]
-    author = clean_utf8_bmp(
-        video_info.get("author", {}).get("unique_id", "tiktok")
-    )[:24]
-    likes = format_compact_count(video_info.get("digg_count", 0))
-    cmts = format_compact_count(video_info.get("comment_count", 0))
-    music = clean_utf8_bmp(
-        video_info.get("music_info", {}).get("title", "Âm thanh gốc")
-    )[:40]
-
-    dur = int(video_info.get("duration", 0))
-    meta_line = f"META|{title}|@{author.lstrip('@')}|{likes}|{cmts}|{music}|0|{dur}"
-    self.last_meta_line = meta_line
+    self._comments_loaded_vid = ""
+    self.all_comments = []
+    self._comment_media_map.clear()
 
     self._stream_credits = INIT_BURST_CREDITS
     self._credit_event.set()
 
-    mode_tag = "JPEG-BURST" if self.use_jpeg else "2BPP"
-    log(
-        "STREAM",
-        f"[{self.client_id}] Phát Video [{self.current_video_idx}] ({mode_tag}): {title}",
-    )
-    await self.send_text(f"ROT_STATE|{1 if self.is_rotated else 0}")
-    await self.send_text(meta_line)
-
-    self.comments_task = asyncio.create_task(
-        self._load_comments_background(video_info, author, play_url, my_gen)
-    )
     if self.use_jpeg:
-      entry = self._get_or_create_entry(video_info, start_prefetch=False)
-      self._active_entry = entry
-      if len(entry.frames) == 0:
+      media = self._get_or_prepare_media(video_info)
+      self._active_media = media
+      if not media.ready:
         self.cover_task = asyncio.create_task(
-            self._send_cover_preview(entry, my_gen)
+            self._send_cover_preview(media, my_gen)
         )
       self.stream_task = asyncio.create_task(
-          self._consume_cache_stream(entry, my_gen, send_rot_apply=False)
+          self._stream_local_media(media, video_info, my_gen)
       )
     else:
+      title = clean_utf8_bmp(video_info.get("title", "TikTok Video"))[:60]
+      author = clean_utf8_bmp(
+          video_info.get("author", {}).get("unique_id", "tiktok")
+      )[:24]
+      likes = format_compact_count(video_info.get("digg_count", 0))
+      cmts = format_compact_count(video_info.get("comment_count", 0))
+      music = clean_utf8_bmp(
+          video_info.get("music_info", {}).get("title", "Âm thanh gốc")
+      )[:40]
+      dur = int(video_info.get("duration", 0))
+      meta_line = f"META|{title}|@{author.lstrip('@')}|{likes}|{cmts}|{music}|0|{dur}"
+      self.last_meta_line = meta_line
+      await self.send_text(meta_line)
       self.stream_task = asyncio.create_task(
           self._stream_legacy_2bpp(play_url, my_gen)
       )
 
-  async def _switch_rotate_without_reset(self, new_rotated: bool):
-    """Đổi hướng xoay tường minh (CMD:ROTATE|0/1). CHỈ gửi ROT_APPLY ngay khi frame đầu của bản xoay đã sẵn sàng!"""
-    if new_rotated == self.is_rotated and self.stream_task and not self.stream_task.done():
-      return
-    self.is_rotated = new_rotated
-    if not self.is_playing or not self.current_feed or self.current_video_idx >= len(self.current_feed):
-      await self.send_text(f"ROT_STATE|{1 if self.is_rotated else 0}")
-      return
-    await self.stop_streaming_async()
-    video_info = self.current_feed[self.current_video_idx]
-    play_url = video_info.get("play", "")
-    if not play_url:
-      return
-    my_gen = self._play_gen
-    self._stream_credits = INIT_BURST_CREDITS
-    self._credit_event.set()
-    if self.use_jpeg:
-      entry = self._get_or_create_entry(video_info, start_prefetch=False)
-      self._active_entry = entry
-      self.stream_task = asyncio.create_task(
-          self._consume_cache_stream(entry, my_gen, send_rot_apply=True)
-      )
-    else:
-      await self.send_text(f"ROT_APPLY|{1 if self.is_rotated else 0}")
-      self.stream_task = asyncio.create_task(
-          self._stream_legacy_2bpp(play_url, my_gen)
-      )
-
-  async def _send_cover_preview(self, entry: VideoCacheEntry, my_gen: int):
+  async def _send_cover_preview(self, media: LocalVideoMedia, my_gen: int):
     try:
-      if entry.cover_jpeg is None and entry.cover_url:
-        await self._populate_entry_cover(entry)
+      if media.cover_jpeg is None and media.cover_url:
+        await self._populate_media_cover(media)
       if (
-          entry.cover_jpeg
+          media.cover_jpeg
           and self.is_active
           and self._play_gen == my_gen
           and self.is_playing
       ):
-        await self.send_packet(PKT_COVER_JPEG, entry.cover_jpeg)
+        await self.send_packet(PKT_COVER_JPEG, media.cover_jpeg)
     except asyncio.CancelledError:
       pass
 
@@ -1541,148 +1494,156 @@ class ClientSession:
         pass
     return self.is_active and self.is_playing and self._play_gen == my_gen
 
-  async def _consume_cache_stream(
-      self,
-      entry: VideoCacheEntry,
-      my_gen: int,
-      send_rot_apply: bool = False,
+  async def _stream_local_media(
+      self, media: LocalVideoMedia, video_info: Dict[str, Any], my_gen: int
   ):
-    """Phát từ cache pre-fetch rồi nối thẳng live ffmpeg tới HẾT TOÀN BỘ VIDEO (không bao giờ cắt cụt!)."""
-    live_vp = None
-    live_ap = None
+    """Phát từ file MP4/PCM cục bộ bằng DUY NHẤT 1 tiến trình ffmpeg ở 15 FPS -> mượt, trọn vẹn, không bao giờ cắt cụt."""
+    video_proc = None
+    pcm_file = None
     try:
-      # Nếu entry đang có prefetch_task chạy dở -> đợi prefetch nhả frame hoặc kết thúc ngắn gọn
-      rot_apply_pending = send_rot_apply
-      prefetch_triggered = False
+      if not media.ready and not media.failed:
+        await media.ready_event.wait()
+
+      if not self.is_active or not self.is_playing or self._play_gen != my_gen:
+        return
+
+      if media.failed or not media.mp4_path or not os.path.exists(media.mp4_path):
+        await self.send_toast("Không tải được video")
+        self.is_playing = False
+        return
+
+      title = clean_utf8_bmp(video_info.get("title", "TikTok Video"))[:60]
+      author = clean_utf8_bmp(
+          video_info.get("author", {}).get("unique_id", "tiktok")
+      )[:24]
+      likes = format_compact_count(video_info.get("digg_count", 0))
+      cmts = format_compact_count(video_info.get("comment_count", 0))
+      music = clean_utf8_bmp(
+          video_info.get("music_info", {}).get("title", "Âm thanh gốc")
+      )[:40]
+      dur = int(video_info.get("duration", 0))
+
+      # META mở rộng: ...|isLiked|dur|fps|srcRot|contentW (tương thích ngược hoàn toàn)
+      meta_line = (
+          f"META|{title}|@{author.lstrip('@')}|{likes}|{cmts}|{music}|0|"
+          f"{dur}|{JPEG_FPS}|{media.src_rot}|{media.content_w}"
+      )
+      self.last_meta_line = meta_line
+      log(
+          "STREAM",
+          f"[{self.client_id}] Phát Video [{self.current_video_idx}] (15FPS srcRot={media.src_rot} w={media.content_w}): {title}",
+      )
+      await self.send_text(meta_line)
+
       loop = asyncio.get_event_loop()
       raw_frame_size = JPEG_W * JPEG_H
+      prefetch_triggered = False
+
+      vf_prefix = "transpose=1," if media.src_rot == 1 else ""
+      vf_filter = (
+          f"{vf_prefix}scale={JPEG_W}:{JPEG_H}:"
+          "force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+          f"pad={JPEG_W}:{JPEG_H}:(ow-iw)/2:(oh-ih)/2,format=gray"
+      )
+      video_cmd = [
+          "ffmpeg",
+          "-loglevel",
+          "error",
+          "-threads",
+          "1",
+          "-i",
+          media.mp4_path,
+          "-vf",
+          vf_filter,
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "gray",
+          "-r",
+          f"{JPEG_FPS}",
+          "-an",
+          "-",
+      ]
 
       while self.is_active and self.is_playing and self._play_gen == my_gen:
-        idx = 0
+        video_proc = subprocess.Popen(
+            video_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+        self.video_proc = video_proc
+        pcm_file = (
+            open(media.pcm_path, "rb")
+            if media.pcm_path and os.path.exists(media.pcm_path)
+            else None
+        )
 
-        # Bước 1: Bắn toàn bộ phần đã có sẵn trong entry.frames (prefetched / cached)
+        frame_idx = 0
         while self.is_active and self.is_playing and self._play_gen == my_gen:
-          if idx < len(entry.frames):
-            if not await self._wait_credit(my_gen):
-              return
-            if rot_apply_pending:
-              rot_apply_pending = False
-              await self.send_text(f"ROT_APPLY|{1 if entry.is_rotated else 0}")
-            jpeg_bytes, pcm_bytes = entry.frames[idx]
-            idx += 1
-            self._stream_credits -= 1
-            await self.send_packet(PKT_VIDEO_JPEG, jpeg_bytes)
-            if pcm_bytes:
-              await self.send_packet(PKT_AUDIO, pcm_bytes)
-            if not prefetch_triggered and idx >= 24:
-              prefetch_triggered = True
-              self._start_prefetch_next()
-            if (idx & 3) == 0:
-              await asyncio.sleep(0)
-          elif entry.prefetch_task and not entry.prefetch_task.done():
-            # Prefetch đang tải tiếp frame kế tiếp -> đợi nhẹ
-            entry.new_data_event.clear()
-            try:
-              await asyncio.wait_for(entry.new_data_event.wait(), timeout=1.0)
-            except asyncio.TimeoutError:
-              pass
-          else:
-            break
+          if not await self._wait_credit(my_gen):
+            return
 
-        if not self.is_active or not self.is_playing or self._play_gen != my_gen:
-          return
-
-        # Bước 2: Nếu video chưa tải hết tới EOF (video > 6s hoặc chưa cache) -> nối live ffmpeg tới HẾT VIDEO!
-        if not entry.done:
-          seek_sec = idx / 12.0 if idx > 0 else 0.0
-          live_vp, live_ap = self._spawn_ffmpeg_pair(
-              entry.play_url, entry.is_rotated, seek_sec=seek_sec
+          raw_gray = await loop.run_in_executor(
+              None, read_stream_exact, video_proc.stdout, raw_frame_size
           )
-          self.video_proc = live_vp
-          self.audio_proc = live_ap
-          live_frames_read = 0
-          natural_eof = False
+          if not raw_gray or len(raw_gray) < raw_frame_size:
+            break
+          if not self.is_active or not self.is_playing or self._play_gen != my_gen:
+            return
 
-          while self.is_active and self.is_playing and self._play_gen == my_gen:
-            if not await self._wait_credit(my_gen):
-              return
-
-            raw_gray = await loop.run_in_executor(
-                None, read_stream_exact, live_vp.stdout, raw_frame_size
-            )
-            if not raw_gray or len(raw_gray) < raw_frame_size:
-              natural_eof = True
-              break
-            if not self.is_active or not self.is_playing or self._play_gen != my_gen:
-              return
-
-            jpeg_bytes = await loop.run_in_executor(
-                None, image_to_gray_jpeg, raw_gray, JPEG_W, JPEG_H, JPEG_QUALITY
-            )
-            target_audio_samples = int(
-                (idx + 1) * AUDIO_SAMPLE_RATE / 12
-            ) - int(idx * AUDIO_SAMPLE_RATE / 12)
-            target_audio_bytes = target_audio_samples * 2
-            pcm_bytes = await loop.run_in_executor(
-                None, read_stream_exact, live_ap.stdout, target_audio_bytes
-            )
+          jpeg_bytes = await loop.run_in_executor(
+              None, image_to_gray_jpeg, raw_gray, JPEG_W, JPEG_H, JPEG_QUALITY
+          )
+          target_audio_samples = int(
+              (frame_idx + 1) * AUDIO_SAMPLE_RATE / JPEG_FPS
+          ) - int(frame_idx * AUDIO_SAMPLE_RATE / JPEG_FPS)
+          target_audio_bytes = target_audio_samples * 2
+          pcm_bytes = b""
+          if pcm_file:
+            pcm_bytes = pcm_file.read(target_audio_bytes)
             if len(pcm_bytes) % 2 != 0:
               pcm_bytes = pcm_bytes[:-1]
 
-            if rot_apply_pending:
-              rot_apply_pending = False
-              await self.send_text(f"ROT_APPLY|{1 if entry.is_rotated else 0}")
+          frame_idx += 1
+          self._stream_credits -= 1
 
-            # Lưu thêm vào cache nếu tổng số frame <= MAX_CACHE_FRAMES (25s)
-            if idx == len(entry.frames) and len(entry.frames) < MAX_CACHE_FRAMES:
-              entry.frames.append((jpeg_bytes, pcm_bytes))
+          await self.send_packet(PKT_VIDEO_JPEG, jpeg_bytes)
+          if pcm_bytes:
+            await self.send_packet(PKT_AUDIO, pcm_bytes)
 
-            idx += 1
-            live_frames_read += 1
-            self._stream_credits -= 1
+          if not prefetch_triggered and frame_idx >= 24:
+            prefetch_triggered = True
+            self._prefetch_next_mp4()
 
-            await self.send_packet(PKT_VIDEO_JPEG, jpeg_bytes)
-            if pcm_bytes:
-              await self.send_packet(PKT_AUDIO, pcm_bytes)
+          if (frame_idx & 3) == 0:
+            await asyncio.sleep(0)
 
-            if not prefetch_triggered and idx >= 24:
-              prefetch_triggered = True
-              self._start_prefetch_next()
+        if pcm_file:
+          pcm_file.close()
+          pcm_file = None
+        await asyncio.to_thread(_terminate_proc, video_proc)
+        if self.video_proc is video_proc:
+          self.video_proc = None
+        video_proc = None
 
-            if (idx & 3) == 0:
-              await asyncio.sleep(0)
+        if frame_idx == 0:
+          await self.send_toast("Không giải mã được video")
+          self.is_playing = False
+          return
 
-          # Dọn dẹp ffmpeg live ngay khi xong 1 lượt phát
-          await asyncio.to_thread(_terminate_proc, live_vp)
-          await asyncio.to_thread(_terminate_proc, live_ap)
-          if self.video_proc is live_vp:
-            self.video_proc = None
-          if self.audio_proc is live_ap:
-            self.audio_proc = None
-          live_vp = None
-          live_ap = None
-
-          if natural_eof and idx <= MAX_CACHE_FRAMES and len(entry.frames) == idx and idx > 0:
-            entry.done = True
-          elif idx == 0:
-            entry.failed = True
-            await self.send_toast("Không tải được video")
-            self.is_playing = False
-            return
-
-        # Kết thúc 1 lượt trọn vẹn của video -> lặp lại mượt từ đầu!
+        # Phát hết 100% file cục bộ -> lặp mượt từ đầu (không reset buffer!)
         await asyncio.sleep(0.05)
     except asyncio.CancelledError:
       pass
     except Exception as e:
-      log("STREAM_ERR", f"[{self.client_id}] Cache stream error: {e}")
+      log("STREAM_ERR", f"[{self.client_id}] Local stream error: {e}")
     finally:
-      await asyncio.to_thread(_terminate_proc, live_vp)
-      await asyncio.to_thread(_terminate_proc, live_ap)
-      if self.video_proc is live_vp:
+      if pcm_file:
+        try:
+          pcm_file.close()
+        except Exception:
+          pass
+      await asyncio.to_thread(_terminate_proc, video_proc)
+      if self.video_proc is video_proc:
         self.video_proc = None
-      if self.audio_proc is live_ap:
-        self.audio_proc = None
 
   async def _get_cached_avatar_16(
       self, avt_url: str, gray8: bool
@@ -2012,13 +1973,33 @@ class ClientSession:
         await self.play_current_video()
 
       elif cmd_line == "CMD:TOGGLE_PLAY":
-        self.is_playing = not self.is_playing
-        if self.is_playing and (
-            not self.stream_task or self.stream_task.done()
-        ):
-          await self.play_current_video()
-        elif not self.is_playing:
-          await self.stop_streaming_async()
+        # Firmware mới tự Pause/Resume cục bộ 0ms không reset; chỉ giữ cho firmware legacy 2bpp
+        if not self.use_jpeg:
+          self.is_playing = not self.is_playing
+          if self.is_playing and (
+              not self.stream_task or self.stream_task.done()
+          ):
+            await self.play_current_video()
+          elif not self.is_playing:
+            await self.stop_streaming_async()
+
+      elif cmd_line == "CMD:OPEN_CMT":
+        # Chỉ tải bình luận theo yêu cầu khi người dùng mở mục bình luận (tránh chen luồng video!)
+        if self.current_feed and self.current_video_idx < len(self.current_feed):
+          video_info = self.current_feed[self.current_video_idx]
+          vid = self._make_media_key(video_info)
+          if vid != self._comments_loaded_vid:
+            self._comments_loaded_vid = vid
+            author = clean_utf8_bmp(
+                video_info.get("author", {}).get("unique_id", "tiktok")
+            )[:24]
+            play_url = video_info.get("play", "")
+            my_gen = self._play_gen
+            if self.comments_task and not self.comments_task.done():
+              self.comments_task.cancel()
+            self.comments_task = asyncio.create_task(
+                self._load_comments_background(video_info, author, play_url, my_gen)
+            )
 
       elif cmd_line == "CMD:LIKE_VIDEO":
         await self.send_toast("Đã thả tim video ♥")
@@ -2070,12 +2051,16 @@ class ClientSession:
         if not self.stream_task or self.stream_task.done():
           await self.play_current_video()
 
-      elif cmd_line.startswith("CMD:ROTATE|"):
-        val = cmd_line.split("|", 1)[1].strip()
-        await self._switch_rotate_without_reset(val == "1")
-
-      elif cmd_line == "CMD:TOGGLE_ROTATE":
-        await self._switch_rotate_without_reset(not self.is_rotated)
+      elif cmd_line.startswith("CMD:ROTATE|") or cmd_line == "CMD:TOGGLE_ROTATE":
+        # Firmware mới xoay 100% cục bộ 0ms trên ESP32 không reload video!
+        if not self.use_jpeg:
+          self.is_rotated = (
+              cmd_line.split("|", 1)[1].strip() == "1"
+              if cmd_line.startswith("CMD:ROTATE|")
+              else (not self.is_rotated)
+          )
+          if self.is_playing:
+            await self.play_current_video()
 
       elif cmd_line.startswith("CMD:GET_FULL_IMG|"):
         parts = cmd_line.split("|", 2)
